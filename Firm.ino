@@ -3,8 +3,7 @@
 
   Target:
     - Classic ESP32-WROOM-32 / NodeMCU-32S
-    - Arduino IDE 1.8.x
-    - Designed to compile with Arduino-ESP32 core 1.0.6, 2.x and 3.x
+    - Espressif Arduino-ESP32 core 4.0.0 (ESP-IDF 6.1.1)
 
   Dashboard:
     http://192.168.77.1/
@@ -14,21 +13,21 @@
   Features:
     - AP + STA mode; AP remains available while changing upstream Wi-Fi
     - Asynchronous Wi-Fi scan and dashboard network picker
-    - Password dialog and persistent credentials in ESP32 EEPROM emulation
+    - Password dialog and persistent credentials in ESP32 NVS via Preferences
     - Automatic reconnect with exponential backoff
     - Captive-portal detection for common mobile/desktop OSes
     - DNS proxy: local portal aliases are redirected to the ESP32; other DNS
       questions are forwarded upstream after the STA connects
     - Live status and RAM-based event log
-    - Maximum classic ESP32 TX power request (19.5 dBm)
+    - Module-appropriate maximum TX request (19.5 dBm)
+    - Wi-Fi power save disabled; AP uses 20 MHz for range/stability
+    - AP channel aligned to the selected upstream network before STA join
+    - Dashboard polling recovers after a brief channel-change disconnect
     - No Serial output
 
   Important:
     - Classic ESP32 is 2.4 GHz only. Select a 2.4 GHz phone hotspot/router.
-    - On Arduino-ESP32 core 3.x, the sketch tries WiFi.AP.enableNAPT().
-    - On core 1.x / 2.x, this sketch intentionally reports NAT unavailable.
-      AP+STA and the management portal still work, but those old prebuilt
-      cores generally do not provide a usable, enabled NAPT implementation.
+    - Requires Arduino-ESP32 core 4.0.0 or newer; NAT uses WiFi.AP.enableNAPT().
     - Captive portal pop-up behavior depends on the phone OS. If no pop-up
       appears, open http://192.168.77.1/ manually.
     - esprepeater.com is a local DNS alias, not a registered public website.
@@ -38,14 +37,24 @@
 #include <WiFi.h>
 #include <WebServer.h>
 #include <WiFiUdp.h>
-#include <EEPROM.h>
+#include <Preferences.h>
+#include <esp_netif.h>
+#include <dhcpserver/dhcpserver.h>
 #include <ESPmDNS.h>
+#include <esp_wifi.h>
+#include <esp_system.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/portmacro.h>
 #include <string.h>
 
 #if defined(__has_include)
   #if __has_include(<esp_arduino_version.h>)
     #include <esp_arduino_version.h>
   #endif
+#endif
+
+#if !defined(ESP_ARDUINO_VERSION_MAJOR) || (ESP_ARDUINO_VERSION_MAJOR < 4)
+  #error "This sketch requires Espressif Arduino-ESP32 core 4.0.0 or newer."
 #endif
 
 // -----------------------------------------------------------------------------
@@ -65,28 +74,26 @@ static const char *LOCAL_DOMAIN_2 = "www.esprepeater.com";
 
 static const uint8_t AP_CHANNEL = 1;
 static const uint8_t AP_MAX_CLIENTS = 4;
-static const uint32_t CONNECT_TIMEOUT_BEFORE_RETRY_MS = 15000UL;
+static const uint32_t CONNECT_TIMEOUT_BEFORE_RETRY_MS = 20000UL;
 static const uint32_t MAX_RETRY_DELAY_MS = 60000UL;
 static const uint32_t STATUS_INTERVAL_MS = 1000UL;
 
 // Classic ESP32 maximum requested Wi-Fi transmit power.
-static const wifi_power_t REQUESTED_TX_POWER = WIFI_POWER_19_5dBm;
+static const wifi_power_t REQUESTED_TX_POWER = WIFI_POWER_19_5dBm; // Appropriate peak request for ESP32-WROOM-32
 
 // -----------------------------------------------------------------------------
-// EEPROM CREDENTIAL STORAGE
+// CREDENTIAL CACHE
 // -----------------------------------------------------------------------------
-
-static const uint32_t EEPROM_MAGIC = 0x45535052UL;  // "ESPR"
-static const size_t EEPROM_BYTES = 128;
 
 struct SavedWiFiCredentials {
-  uint32_t magic;
   char ssid[33];
   char password[65];
+  uint8_t channel;  // Preferred upstream channel (1-13); 0 means unknown
 };
 
 SavedWiFiCredentials savedCredentials;
-bool eepromReady = false;
+Preferences preferences;
+bool preferencesReady = false;
 bool haveCredentials = false;
 
 // -----------------------------------------------------------------------------
@@ -98,29 +105,91 @@ WiFiUDP dnsListener;
 WiFiUDP dnsForwarder;
 
 bool dnsProxyStarted = false;
-bool dnsRequestPending = false;
 bool portalMode = true;
+
+static const uint8_t DNS_PENDING_MAX = 12;
+struct PendingDnsRequest {
+  bool used;
+  IPAddress clientIP;
+  uint16_t clientPort;
+  uint16_t originalId;
+  uint16_t forwardedId;
+  IPAddress resolver;
+  uint32_t sentAt;
+};
+PendingDnsRequest pendingDns[DNS_PENDING_MAX];
+uint16_t nextForwardDnsId = 0x4A31;
+
 bool upstreamWasConnected = false;
 bool hasEverConnected = false;
 bool natActive = false;
 bool scanInProgress = false;
 bool mdnsStarted = false;
 
-IPAddress pendingDnsClientIP;
-uint16_t pendingDnsClientPort = 0;
-uint16_t pendingDnsTransactionId = 0;
-uint32_t pendingDnsSince = 0;
-IPAddress pendingDnsResolver;
 
 uint8_t previousAPClientCount = 0;
+uint8_t currentAPChannel = AP_CHANNEL;
+
+// Connection requests are applied after the HTTP response has been sent.
+// A channel change can briefly interrupt the phone's connection to the AP.
+bool pendingConnection = false;
+String pendingSSID;
+String pendingPassword;
+uint8_t pendingChannel = 0;
+uint32_t pendingConnectionAt = 0;
+
 uint32_t bootMillis = 0;
 uint32_t lastReconnectAttempt = 0;
 uint32_t retryDelayMs = CONNECT_TIMEOUT_BEFORE_RETRY_MS;
 uint32_t lastStatusCheck = 0;
 uint32_t reconnectAttempts = 0;
 
+// Wi-Fi callbacks run on a system task. They only set flags here; all String
+// allocation, logging, HTTP work and reconnect operations happen in loop().
+static portMUX_TYPE wifiEventMux = portMUX_INITIALIZER_UNLOCKED;
+volatile uint32_t pendingWiFiEvents = 0;
+volatile uint8_t pendingDisconnectReason = 0;
+static const uint32_t EVT_STA_CONNECTED = 1UL << 0;
+static const uint32_t EVT_STA_GOT_IP = 1UL << 1;
+static const uint32_t EVT_STA_DISCONNECTED = 1UL << 2;
+static const uint32_t EVT_AP_CLIENT_CONNECTED = 1UL << 3;
+static const uint32_t EVT_AP_CLIENT_DISCONNECTED = 1UL << 4;
+
+void onWiFiEvent(arduino_event_t *event) {
+  if (event == NULL) return;
+  uint32_t flag = 0;
+  uint8_t reason = 0;
+  switch (event->event_id) {
+    case ARDUINO_EVENT_WIFI_STA_CONNECTED:
+      flag = EVT_STA_CONNECTED;
+      break;
+    case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+      flag = EVT_STA_GOT_IP;
+      break;
+    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
+      flag = EVT_STA_DISCONNECTED;
+      reason = event->event_info.wifi_sta_disconnected.reason;
+      break;
+    case ARDUINO_EVENT_WIFI_AP_STACONNECTED:
+      flag = EVT_AP_CLIENT_CONNECTED;
+      break;
+    case ARDUINO_EVENT_WIFI_AP_STADISCONNECTED:
+      flag = EVT_AP_CLIENT_DISCONNECTED;
+      break;
+    default:
+      break;
+  }
+  if (flag) {
+    portENTER_CRITICAL(&wifiEventMux);
+    pendingWiFiEvents |= flag;
+    if (flag == EVT_STA_DISCONNECTED) pendingDisconnectReason = reason;
+    portEXIT_CRITICAL(&wifiEventMux);
+  }
+}
+
 String selectedSSID;
 String lastConnectedSSID;
+uint8_t selectedChannel = 0;
 
 // Event log ring buffer.
 static const uint8_t LOG_CAPACITY = 32;
@@ -163,83 +232,116 @@ String jsonEscape(const String &value) {
 }
 
 // -----------------------------------------------------------------------------
-// EEPROM HELPERS
+// NVS CREDENTIAL STORAGE (Preferences)
 // -----------------------------------------------------------------------------
 
 bool loadSavedCredentials() {
-  eepromReady = EEPROM.begin(EEPROM_BYTES);
-  if (!eepromReady) {
-    addLog("Credential storage unavailable");
+  preferencesReady = preferences.begin("esp-repeater", false);
+  if (!preferencesReady) {
+    addLog("NVS credential storage unavailable");
+    return false;
+  }
+
+  String ssid = preferences.getString("ssid", "");
+  String password = preferences.getString("password", "");
+  uint8_t channel = preferences.getUChar("channel", 0);
+
+  if (ssid.length() == 0 || ssid.length() > 32 || password.length() > 63) {
+    haveCredentials = false;
     return false;
   }
 
   memset(&savedCredentials, 0, sizeof(savedCredentials));
-  EEPROM.get(0, savedCredentials);
-
-  const bool validMagic = savedCredentials.magic == EEPROM_MAGIC;
-  const bool ssidTerminated = memchr(savedCredentials.ssid, '\0', sizeof(savedCredentials.ssid)) != NULL;
-  const bool passTerminated = memchr(savedCredentials.password, '\0', sizeof(savedCredentials.password)) != NULL;
-  const size_t ssidLength = ssidTerminated ? strlen(savedCredentials.ssid) : 0;
-  const size_t passLength = passTerminated ? strlen(savedCredentials.password) : 0;
-
-  if (validMagic && ssidTerminated && passTerminated &&
-      ssidLength > 0 && ssidLength <= 32 && passLength <= 63) {
-    haveCredentials = true;
-    selectedSSID = String(savedCredentials.ssid);
-    addLog("Saved upstream network loaded");
-    return true;
-  }
-
-  haveCredentials = false;
-  memset(&savedCredentials, 0, sizeof(savedCredentials));
-  return false;
+  ssid.toCharArray(savedCredentials.ssid, sizeof(savedCredentials.ssid));
+  password.toCharArray(savedCredentials.password, sizeof(savedCredentials.password));
+  savedCredentials.channel = (channel >= 1 && channel <= 13) ? channel : 0;
+  selectedSSID = ssid;
+  selectedChannel = savedCredentials.channel;
+  haveCredentials = true;
+  addLog("Saved upstream network loaded from NVS");
+  return true;
 }
 
-bool saveCredentials(const String &ssid, const String &password) {
-  if (!eepromReady || ssid.length() == 0 || ssid.length() > 32 || password.length() > 63) {
+bool saveCredentials(const String &ssid, const String &password, uint8_t channel) {
+  if (!preferencesReady || ssid.length() == 0 || ssid.length() > 32 || password.length() > 63) {
     return false;
   }
 
-  SavedWiFiCredentials next;
-  memset(&next, 0, sizeof(next));
-  next.magic = EEPROM_MAGIC;
-  ssid.toCharArray(next.ssid, sizeof(next.ssid));
-  password.toCharArray(next.password, sizeof(next.password));
+  const size_t ssidWritten = preferences.putString("ssid", ssid);
+  const size_t passWritten = preferences.putString("password", password);
+  const size_t channelWritten = preferences.putUChar("channel", (channel >= 1 && channel <= 13) ? channel : 0);
+  if (ssidWritten != ssid.length() || passWritten != password.length() || channelWritten != 1) {
+    return false;
+  }
 
-  EEPROM.put(0, next);
-  if (!EEPROM.commit()) return false;
-
-  memcpy(&savedCredentials, &next, sizeof(next));
+  memset(&savedCredentials, 0, sizeof(savedCredentials));
+  ssid.toCharArray(savedCredentials.ssid, sizeof(savedCredentials.ssid));
+  password.toCharArray(savedCredentials.password, sizeof(savedCredentials.password));
+  savedCredentials.channel = (channel >= 1 && channel <= 13) ? channel : 0;
   selectedSSID = ssid;
+  selectedChannel = savedCredentials.channel;
   haveCredentials = true;
   return true;
 }
 
 void eraseCredentials() {
-  if (eepromReady) {
-    SavedWiFiCredentials empty;
-    memset(&empty, 0, sizeof(empty));
-    EEPROM.put(0, empty);
-    EEPROM.commit();
+  if (preferencesReady) {
+    preferences.remove("ssid");
+    preferences.remove("password");
+    preferences.remove("channel");
   }
 
   memset(&savedCredentials, 0, sizeof(savedCredentials));
   haveCredentials = false;
   selectedSSID = "";
+  selectedChannel = 0;
 }
 
 // -----------------------------------------------------------------------------
 // TX POWER / NAT
 // -----------------------------------------------------------------------------
 
-void applyMaximumTransmitPower() {
-  // This sets the highest power level exposed by the classic ESP32 Arduino API.
-  // Actual conducted/radiated power remains subject to hardware and regulatory limits.
+void applyRadioSettings() {
+  // Avoid modem-sleep latency and keep AP service responsive during STA traffic.
+  WiFi.setSleep(false);
+  esp_wifi_set_ps(WIFI_PS_NONE);
+
+  // Keep the AP at 20 MHz (HT20): usually more robust in crowded 2.4 GHz
+  // environments than HT40. Keep legacy b/g/n rates enabled for compatibility.
+  esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);
+  esp_wifi_set_protocol(WIFI_IF_AP,
+                        WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
+
+  // ESP32-WROOM-32 datasheet lists 19.5 dBm typical for 802.11b and lower
+  // typical output for 11g/11n rates. Do not request an unsupported RF boost.
   WiFi.setTxPower(REQUESTED_TX_POWER);
 }
 
+void applyMaximumTransmitPower() {
+  // Kept as a wrapper so existing call sites remain explicit.
+  applyRadioSettings();
+}
+
+bool alignAPChannel(uint8_t channel) {
+  if (channel < 1 || channel > 13) return false;
+  if (channel == currentAPChannel) return true;
+
+  addLog("Aligning repeater radio to upstream channel " + String(channel));
+  // AP and STA share one 2.4 GHz radio. The AP must follow the upstream
+  // channel; connected AP clients may briefly reassociate during this switch.
+  const esp_err_t result = esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE);
+  if (result == ESP_OK) {
+    currentAPChannel = channel;
+    applyRadioSettings();
+    addLog("Repeater AP channel changed to " + String(channel));
+    return true;
+  }
+  addLog("Channel alignment failed; station may migrate AP channel on join");
+  return false;
+}
+
 void setNAT(bool enable) {
-#if defined(ESP_ARDUINO_VERSION_MAJOR) && (ESP_ARDUINO_VERSION_MAJOR >= 3)
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && (ESP_ARDUINO_VERSION_MAJOR >= 4)
   if (enable && WiFi.status() != WL_CONNECTED) {
     natActive = false;
     return;
@@ -261,27 +363,36 @@ void setNAT(bool enable) {
 // WIFI CONNECTION CONTROL
 // -----------------------------------------------------------------------------
 
-void beginUpstreamConnection(const String &ssid, const String &password, bool persist) {
+void beginUpstreamConnection(const String &ssid, const String &password,
+                             uint8_t channel, bool persist) {
   if (ssid.length() == 0 || ssid.length() > 32 || password.length() > 63) {
     addLog("Rejected invalid Wi-Fi credentials");
     return;
   }
 
-  bool stored = false;
-  if (persist) stored = saveCredentials(ssid, password);
-
-  // Keep a RAM copy even if EEPROM storage is unavailable, so retries during
-  // this boot still use the newly selected network rather than old credentials.
-  if (!stored) {
+  if (persist) {
+    if (!saveCredentials(ssid, password, channel)) {
+      addLog("Flash save failed; credentials kept for this session");
+      memset(&savedCredentials, 0, sizeof(savedCredentials));
+      ssid.toCharArray(savedCredentials.ssid, sizeof(savedCredentials.ssid));
+      password.toCharArray(savedCredentials.password, sizeof(savedCredentials.password));
+      savedCredentials.channel = (channel >= 1 && channel <= 13) ? channel : 0;
+      selectedSSID = ssid;
+      selectedChannel = savedCredentials.channel;
+      haveCredentials = true;
+    }
+  } else {
     memset(&savedCredentials, 0, sizeof(savedCredentials));
-    savedCredentials.magic = EEPROM_MAGIC;
     ssid.toCharArray(savedCredentials.ssid, sizeof(savedCredentials.ssid));
     password.toCharArray(savedCredentials.password, sizeof(savedCredentials.password));
-    if (persist) addLog("Credentials active for this session; flash save failed");
+    savedCredentials.channel = (channel >= 1 && channel <= 13) ? channel : 0;
+    selectedSSID = ssid;
+    selectedChannel = savedCredentials.channel;
+    haveCredentials = true;
   }
 
   selectedSSID = ssid;
-  haveCredentials = true;
+  selectedChannel = (channel >= 1 && channel <= 13) ? channel : 0;
   portalMode = true;
   retryDelayMs = CONNECT_TIMEOUT_BEFORE_RETRY_MS;
   reconnectAttempts = 0;
@@ -289,11 +400,18 @@ void beginUpstreamConnection(const String &ssid, const String &password, bool pe
 
   addLog("Connecting to: " + ssid);
 
-  // Keep AP mode running; only restart the station connection.
+  // Disconnect only the STA interface; do not turn off the repeater AP.
   WiFi.disconnect(false);
   delay(80);
+
+  // The classic ESP32 has one radio. Align the AP to the selected hotspot's
+  // channel before joining it, avoiding a second surprise channel migration.
+  if (selectedChannel >= 1 && selectedChannel <= 13) {
+    alignAPChannel(selectedChannel);
+  }
+
+  applyRadioSettings();
   WiFi.begin(ssid.c_str(), password.c_str());
-  applyMaximumTransmitPower();
 }
 
 void reconnectSavedNetwork(bool manualRequest) {
@@ -310,8 +428,30 @@ void reconnectSavedNetwork(bool manualRequest) {
 
   WiFi.disconnect(false);
   delay(80);
+  if (savedCredentials.channel >= 1 && savedCredentials.channel <= 13) {
+    alignAPChannel(savedCredentials.channel);
+  }
+  applyRadioSettings();
   WiFi.begin(savedCredentials.ssid, savedCredentials.password);
-  applyMaximumTransmitPower();
+}
+
+void processWiFiEvents() {
+  uint32_t events = 0;
+  uint8_t reason = 0;
+  portENTER_CRITICAL(&wifiEventMux);
+  events = pendingWiFiEvents;
+  pendingWiFiEvents = 0;
+  reason = pendingDisconnectReason;
+  pendingDisconnectReason = 0;
+  portEXIT_CRITICAL(&wifiEventMux);
+
+  if (events & EVT_STA_CONNECTED) addLog("Upstream access point association established");
+  if (events & EVT_STA_GOT_IP) addLog("Upstream DHCP address received");
+  if (events & EVT_STA_DISCONNECTED) {
+    addLog("Wi-Fi disconnect event; reason code " + String(reason));
+  }
+  if (events & EVT_AP_CLIENT_CONNECTED) addLog("A device associated with repeater AP");
+  if (events & EVT_AP_CLIENT_DISCONNECTED) addLog("A device left repeater AP");
 }
 
 void maintainUpstreamConnection() {
@@ -327,16 +467,23 @@ void maintainUpstreamConnection() {
 
     addLog("Upstream Wi-Fi connected: " + lastConnectedSSID);
     addLog("Upstream IP: " + WiFi.localIP().toString());
-    applyMaximumTransmitPower();
+    const int connectedChannel = WiFi.channel();
+    if (connectedChannel >= 1 && connectedChannel <= 13) {
+      currentAPChannel = (uint8_t)connectedChannel;
+      selectedChannel = currentAPChannel;
+      savedCredentials.channel = currentAPChannel;
+      if (preferencesReady) preferences.putUChar("channel", currentAPChannel);
+      addLog("Repeater operating channel: " + String(currentAPChannel));
+    }
+    applyRadioSettings();
     setNAT(true);
   }
 
   if (!connected && upstreamWasConnected) {
     upstreamWasConnected = false;
-    natActive = false;
     portalMode = true;
     addLog("Upstream Wi-Fi disconnected");
-    setNAT(false);
+    if (natActive) setNAT(false);
   }
 
   if (!connected && haveCredentials && !scanInProgress) {
@@ -346,7 +493,7 @@ void maintainUpstreamConnection() {
       reconnectAttempts++;
       addLog("Reconnecting to " + String(savedCredentials.ssid));
       WiFi.begin(savedCredentials.ssid, savedCredentials.password);
-      applyMaximumTransmitPower();
+      applyRadioSettings();
 
       if (retryDelayMs < MAX_RETRY_DELAY_MS) {
         retryDelayMs *= 2UL;
@@ -370,7 +517,7 @@ void handleScanStart() {
   if (oldState >= 0) WiFi.scanDelete();
 
   addLog("Wi-Fi scan started");
-  const int16_t result = WiFi.scanNetworks(true, true);
+  const int16_t result = WiFi.scanNetworks(true, true, false, 120, 0);
 
   if (result == -1) {
     scanInProgress = true;
@@ -431,6 +578,7 @@ void handleScanResults() {
 
     json += "{\"ssid\":\"" + jsonEscape(ssid) + "\"";
     json += ",\"rssi\":" + String(rssi);
+    json += ",\"channel\":" + String(WiFi.channel((uint8_t)i));
     json += ",\"secure\":" + String(secure ? "true" : "false");
     json += "}";
   }
@@ -443,6 +591,47 @@ void handleScanResults() {
 }
 
 // -----------------------------------------------------------------------------
+// CORE 4.x DHCP DNS SETUP
+// -----------------------------------------------------------------------------
+
+void configureAPDHCPDNS() {
+  esp_netif_t *apNetif = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
+  if (apNetif == NULL) {
+    addLog("AP network interface handle unavailable; DHCP DNS uses default");
+    return;
+  }
+
+  esp_err_t stopResult = esp_netif_dhcps_stop(apNetif);
+  if (stopResult != ESP_OK && stopResult != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STOPPED) {
+    addLog("Could not pause AP DHCP while setting DNS");
+    return;
+  }
+
+  // ESP-IDF 6 no longer implicitly advertises a custom DNS server when the
+  // DHCP DNS option is enabled. Explicitly set the AP address as the DNS server
+  // and enable the DHCP option so clients send queries to this ESP32's proxy.
+  esp_netif_dns_info_t dnsInfo = {};
+  dnsInfo.ip.type = ESP_IPADDR_TYPE_V4;
+  dnsInfo.ip.u_addr.ip4.addr = static_cast<uint32_t>(AP_IP);
+  const esp_err_t dnsResult = esp_netif_set_dns_info(
+    apNetif, ESP_NETIF_DNS_MAIN, &dnsInfo);
+
+  dhcps_offer_t dnsOffer = OFFER_DNS;
+  const esp_err_t optionResult = esp_netif_dhcps_option(
+    apNetif, ESP_NETIF_OP_SET, ESP_NETIF_DOMAIN_NAME_SERVER,
+    &dnsOffer, sizeof(dnsOffer));
+
+  const esp_err_t startResult = esp_netif_dhcps_start(apNetif);
+  const bool dhcpStarted = (startResult == ESP_OK ||
+                            startResult == ESP_ERR_ESP_NETIF_DHCP_ALREADY_STARTED);
+  if (dnsResult == ESP_OK && optionResult == ESP_OK && dhcpStarted) {
+    addLog("AP DHCP advertises local DNS proxy address");
+  } else {
+    addLog("AP DHCP DNS setup incomplete; local portal may need manual IP");
+  }
+}
+
+// -----------------------------------------------------------------------------
 // DNS PROXY + CAPTIVE PORTAL
 // -----------------------------------------------------------------------------
 
@@ -450,7 +639,7 @@ bool parseDNSQuestion(const uint8_t *packet, uint16_t length,
                       String &domain, uint16_t &qtype, uint16_t &questionEnd) {
   if (length < 17) return false;
   const uint16_t qdCount = ((uint16_t)packet[4] << 8) | packet[5];
-  if (qdCount == 0) return false;
+  if (qdCount != 1) return false;
 
   uint16_t pos = 12;
   domain = "";
@@ -483,44 +672,29 @@ bool isLocalDashboardDomain(const String &domain) {
          domain == "esprepeater.local";
 }
 
-bool isCaptiveCheckDomain(const String &domain) {
-  return domain == "connectivitycheck.gstatic.com" ||
-         domain == "connectivitycheck.android.com" ||
-         domain == "clients3.google.com" ||
-         domain == "captive.apple.com" ||
-         domain == "www.msftconnecttest.com" ||
-         domain == "dns.msftncsi.com" ||
-         domain == "www.msftncsi.com" ||
-         domain == "detectportal.firefox.com" ||
-         domain == "connectivity-check.ubuntu.com";
-}
 
 void sendDNSResponse(IPAddress clientIP, uint16_t clientPort,
                      const uint8_t *query, uint16_t queryLength,
                      uint16_t questionEnd, uint16_t qtype,
                      bool includeAPAddress, bool serverFailure) {
   uint8_t response[512];
-  if (queryLength > sizeof(response) || questionEnd > queryLength) return;
-  memcpy(response, query, queryLength);
+  if (queryLength < 12 || questionEnd < 17 || questionEnd > queryLength) return;
+  if (includeAPAddress && qtype == 1 && questionEnd + 16 > sizeof(response)) return;
 
-  // Set QR and RA; preserve opcode/RD and the checking-disabled bit.
-  response[2] = (uint8_t)(query[2] | 0x80);
-  response[3] = (uint8_t)((query[3] & 0x10) | 0x80);
-  response[4] = 0;
-  response[5] = 1;  // One question
+  // Return just the header + question. This avoids copying large EDNS request
+  // sections into a fixed-size response buffer.
+  memcpy(response, query, questionEnd);
+  response[2] = (uint8_t)(query[2] | 0x80);  // QR=1
+  response[3] = (uint8_t)((query[3] & 0x10) | 0x80); // preserve CD; RA=1
+  response[4] = 0; response[5] = 1; // QDCOUNT=1
   response[6] = 0;
   response[7] = (includeAPAddress && qtype == 1 && !serverFailure) ? 1 : 0;
-  response[8] = 0;
-  response[9] = 0;
-  response[10] = 0;
-  response[11] = 0;
+  response[8] = 0; response[9] = 0;
+  response[10] = 0; response[11] = 0;
 
   uint16_t outLength = questionEnd;
-
   if (includeAPAddress && qtype == 1 && !serverFailure) {
-    // Compressed owner name pointer to QNAME at offset 12.
-    response[outLength++] = 0xC0;
-    response[outLength++] = 0x0C;
+    response[outLength++] = 0xC0; response[outLength++] = 0x0C;
     response[outLength++] = 0x00; response[outLength++] = 0x01; // A
     response[outLength++] = 0x00; response[outLength++] = 0x01; // IN
     response[outLength++] = 0x00; response[outLength++] = 0x00;
@@ -534,9 +708,10 @@ void sendDNSResponse(IPAddress clientIP, uint16_t clientPort,
     response[3] = (uint8_t)((response[3] & 0xF0) | 0x02); // SERVFAIL
   }
 
-  dnsListener.beginPacket(clientIP, clientPort);
-  dnsListener.write(response, outLength);
-  dnsListener.endPacket();
+  if (dnsListener.beginPacket(clientIP, clientPort)) {
+    dnsListener.write(response, outLength);
+    dnsListener.endPacket();
+  }
 }
 
 void startDNSProxy() {
@@ -546,84 +721,131 @@ void startDNSProxy() {
   addLog(dnsProxyStarted ? "DNS portal/proxy started" : "DNS service failed to start");
 }
 
+int findFreeDnsSlot() {
+  for (uint8_t i = 0; i < DNS_PENDING_MAX; i++) {
+    if (!pendingDns[i].used) return i;
+  }
+  return -1;
+}
+
+int findDnsSlotByForwardedId(uint16_t id, const IPAddress &resolver) {
+  for (uint8_t i = 0; i < DNS_PENDING_MAX; i++) {
+    if (pendingDns[i].used && pendingDns[i].forwardedId == id &&
+        pendingDns[i].resolver == resolver) return i;
+  }
+  return -1;
+}
+
+uint16_t allocateForwardDnsId() {
+  // Keep generated transaction IDs distinct from all requests currently pending.
+  for (uint16_t tries = 0; tries < 0xFFFF; tries++) {
+    nextForwardDnsId++;
+    bool inUse = false;
+    for (uint8_t i = 0; i < DNS_PENDING_MAX; i++) {
+      if (pendingDns[i].used && pendingDns[i].forwardedId == nextForwardDnsId) {
+        inUse = true;
+        break;
+      }
+    }
+    if (!inUse) return nextForwardDnsId;
+  }
+  return (uint16_t)esp_random();
+}
+
 void processDNSProxy() {
   if (!dnsProxyStarted) return;
 
-  // Complete the outstanding forwarded DNS request, if any.
-  if (dnsRequestPending) {
-    const int packetSize = dnsForwarder.parsePacket();
-    if (packetSize > 0) {
-      uint8_t reply[512];
-      const int bytesRead = dnsForwarder.read(reply, sizeof(reply));
-      if (bytesRead >= 12) {
-        const uint16_t replyId = ((uint16_t)reply[0] << 8) | reply[1];
-        if (replyId == pendingDnsTransactionId &&
-            dnsForwarder.remotePort() == 53 &&
-            dnsForwarder.remoteIP() == pendingDnsResolver) {
-          dnsListener.beginPacket(pendingDnsClientIP, pendingDnsClientPort);
-          dnsListener.write(reply, (size_t)bytesRead);
-          dnsListener.endPacket();
-          dnsRequestPending = false;
-        }
-      }
-    }
-
-    if (dnsRequestPending && (uint32_t)(millis() - pendingDnsSince) > 2200UL) {
-      dnsRequestPending = false;
+  // Expire old lookups so one lost upstream DNS response cannot block clients.
+  const uint32_t now = millis();
+  for (uint8_t i = 0; i < DNS_PENDING_MAX; i++) {
+    if (pendingDns[i].used && (uint32_t)(now - pendingDns[i].sentAt) > 3000UL) {
+      pendingDns[i].used = false;
     }
   }
 
-  // Accept one new DNS question when no upstream question is pending.
-  if (!dnsRequestPending) {
+  // Process any upstream DNS replies. Each forwarded request has its own ID,
+  // so several phone/browser lookups can be outstanding simultaneously.
+  for (uint8_t n = 0; n < DNS_PENDING_MAX; n++) {
+    const int packetSize = dnsForwarder.parsePacket();
+    if (packetSize <= 0) break;
+
+    uint8_t reply[512];
+    const IPAddress sourceIP = dnsForwarder.remoteIP();
+    const uint16_t sourcePort = dnsForwarder.remotePort();
+    const int bytesRead = dnsForwarder.read(reply, sizeof(reply));
+    if (bytesRead < 12 || sourcePort != 53) continue;
+
+    const uint16_t id = ((uint16_t)reply[0] << 8) | reply[1];
+    const int slot = findDnsSlotByForwardedId(id, sourceIP);
+    if (slot < 0) continue;
+
+    reply[0] = (uint8_t)(pendingDns[slot].originalId >> 8);
+    reply[1] = (uint8_t)(pendingDns[slot].originalId & 0xFF);
+    if (dnsListener.beginPacket(pendingDns[slot].clientIP, pendingDns[slot].clientPort)) {
+      dnsListener.write(reply, (size_t)bytesRead);
+      dnsListener.endPacket();
+    }
+    pendingDns[slot].used = false;
+  }
+
+  // Handle a small batch of client requests per loop so HTTP polling stays fast.
+  for (uint8_t n = 0; n < 4; n++) {
     const int packetSize = dnsListener.parsePacket();
-    if (packetSize > 0) {
-      const IPAddress clientIP = dnsListener.remoteIP();
-      const uint16_t clientPort = dnsListener.remotePort();
-      uint8_t query[512];
-      const int bytesRead = dnsListener.read(query, sizeof(query));
+    if (packetSize <= 0) break;
 
-      if (bytesRead >= 17) {
-        String domain;
-        uint16_t qtype = 0;
-        uint16_t questionEnd = 0;
+    const IPAddress clientIP = dnsListener.remoteIP();
+    const uint16_t clientPort = dnsListener.remotePort();
+    uint8_t query[512];
+    const int bytesRead = dnsListener.read(query, sizeof(query));
+    if (bytesRead < 17 || clientPort == 53) continue;
 
-        if (parseDNSQuestion(query, (uint16_t)bytesRead, domain, qtype, questionEnd)) {
-          const bool localAlias = isLocalDashboardDomain(domain);
-          const bool captiveCheck = isCaptiveCheckDomain(domain);
-          const bool redirectToPortal = localAlias ||
-                                        (portalMode && qtype == 1) ||
-                                        (captiveCheck && portalMode);
+    String domain;
+    uint16_t qtype = 0;
+    uint16_t questionEnd = 0;
+    if (!parseDNSQuestion(query, (uint16_t)bytesRead, domain, qtype, questionEnd)) continue;
 
-          if (redirectToPortal) {
-            sendDNSResponse(clientIP, clientPort, query, (uint16_t)bytesRead,
-                            questionEnd, qtype, true, false);
-          } else if (WiFi.status() == WL_CONNECTED) {
-            IPAddress resolver = WiFi.dnsIP(0);
-            if (resolver == IPAddress(0, 0, 0, 0)) resolver = IPAddress(1, 1, 1, 1);
+    const bool localAlias = isLocalDashboardDomain(domain);
+    if (localAlias || portalMode || WiFi.status() != WL_CONNECTED) {
+      sendDNSResponse(clientIP, clientPort, query, (uint16_t)bytesRead,
+                      questionEnd, qtype, true, false);
+      continue;
+    }
 
-            if (dnsForwarder.beginPacket(resolver, 53)) {
-              dnsForwarder.write(query, (size_t)bytesRead);
-              if (dnsForwarder.endPacket()) {
-                pendingDnsClientIP = clientIP;
-                pendingDnsClientPort = clientPort;
-                pendingDnsTransactionId = ((uint16_t)query[0] << 8) | query[1];
-                pendingDnsSince = millis();
-                pendingDnsResolver = resolver;
-                dnsRequestPending = true;
-              } else {
-                sendDNSResponse(clientIP, clientPort, query, (uint16_t)bytesRead,
-                                questionEnd, qtype, false, true);
-              }
-            } else {
-              sendDNSResponse(clientIP, clientPort, query, (uint16_t)bytesRead,
-                              questionEnd, qtype, false, true);
-            }
-          } else {
-            sendDNSResponse(clientIP, clientPort, query, (uint16_t)bytesRead,
-                            questionEnd, qtype, false, true);
-          }
-        }
-      }
+    IPAddress resolver = WiFi.dnsIP(0);
+    if (resolver == IPAddress(0, 0, 0, 0)) resolver = IPAddress(1, 1, 1, 1);
+
+    const int slot = findFreeDnsSlot();
+    if (slot < 0) {
+      sendDNSResponse(clientIP, clientPort, query, (uint16_t)bytesRead,
+                      questionEnd, qtype, false, true);
+      continue;
+    }
+
+    const uint16_t originalId = ((uint16_t)query[0] << 8) | query[1];
+    const uint16_t forwardedId = allocateForwardDnsId();
+    query[0] = (uint8_t)(forwardedId >> 8);
+    query[1] = (uint8_t)(forwardedId & 0xFF);
+
+    bool sent = false;
+    if (dnsForwarder.beginPacket(resolver, 53)) {
+      dnsForwarder.write(query, (size_t)bytesRead);
+      sent = dnsForwarder.endPacket();
+    }
+
+    if (sent) {
+      pendingDns[slot].used = true;
+      pendingDns[slot].clientIP = clientIP;
+      pendingDns[slot].clientPort = clientPort;
+      pendingDns[slot].originalId = originalId;
+      pendingDns[slot].forwardedId = forwardedId;
+      pendingDns[slot].resolver = resolver;
+      pendingDns[slot].sentAt = now;
+    } else {
+      // Restore the client's transaction ID before returning SERVFAIL.
+      query[0] = (uint8_t)(originalId >> 8);
+      query[1] = (uint8_t)(originalId & 0xFF);
+      sendDNSResponse(clientIP, clientPort, query, (uint16_t)bytesRead,
+                      questionEnd, qtype, false, true);
     }
   }
 }
@@ -675,6 +897,7 @@ button{font:inherit;cursor:pointer;border:0;border-radius:10px;padding:11px 15px
     <div class="card"><div class="label">TRANSMIT POWER</div><div id="tx" class="value">19.5 dBm</div><div class="sub">Maximum API setting requested</div></div>
     <div class="card"><div class="label">RECEIVE GAIN</div><div class="value">Automatic</div><div class="sub">Controlled by ESP32 radio hardware</div></div>
     <div class="card"><div class="label">RECONNECT ATTEMPTS</div><div id="attempts" class="value">0</div><div class="sub">Automatic retry counter</div></div>
+    <div class="card"><div class="label">REPEATER CHANNEL</div><div id="apChannel" class="value blue">—</div><div class="sub">Follows upstream hotspot channel</div></div>
   </section>
 
   <section class="panel">
@@ -688,7 +911,7 @@ button{font:inherit;cursor:pointer;border:0;border-radius:10px;padding:11px 15px
 <div class="modal" id="wifiModal" role="dialog" aria-modal="true" aria-label="Choose Wi-Fi network">
   <div class="sheet">
     <div class="sheetHead"><h3>Choose upstream Wi-Fi</h3><button class="close" onclick="closeWifi()">✕</button></div>
-    <p class="notice">The ESP32 will stay available as <b>ESP32-Repeater</b> while it tries to join the selected network.</p>
+    <p class="notice">The ESP32 keeps its repeater network running. Because it has one Wi-Fi radio, its AP must use the upstream hotspot's channel. Your phone may briefly disconnect during the channel change; reconnect to <b>ESP32-Repeater</b> if it does.</p>
     <button id="scanButton" class="secondary full" onclick="scanNetworks()">↻ Scan for networks</button>
     <div id="scanMessage" class="notice">Tap scan to find nearby 2.4 GHz networks.</div>
     <div id="networkList" class="networkList"></div>
@@ -711,6 +934,7 @@ button{font:inherit;cursor:pointer;border:0;border-radius:10px;padding:11px 15px
 const $ = id => document.getElementById(id);
 let chosenSSID = '';
 let chosenSecure = true;
+let chosenChannel = 0;
 let scanTimer = null;
 let lastLogJSON = '';
 
@@ -772,20 +996,21 @@ function renderNetworks(networks){
     name.textContent = net.ssid;
     const meta = document.createElement('div');
     meta.className = 'netmeta';
-    meta.textContent = (net.secure ? 'Secured network' : 'Open network') + ' · ' + net.rssi + ' dBm';
+    meta.textContent = (net.secure ? 'Secured network' : 'Open network') + ' · ' + net.rssi + ' dBm · Ch ' + net.channel;
     left.append(name, meta);
     const right = document.createElement('div');
     right.className = 'netright';
     right.textContent = net.secure ? '▣  Select' : '◇  Select';
     button.append(left, right);
-    button.addEventListener('click', () => chooseNetwork(net.ssid, !!net.secure));
+    button.addEventListener('click', () => chooseNetwork(net.ssid, !!net.secure, Number(net.channel) || 0));
     list.appendChild(button);
   });
 }
 
-function chooseNetwork(ssid, secure){
+function chooseNetwork(ssid, secure, channel){
   chosenSSID = ssid;
   chosenSecure = secure;
+  chosenChannel = channel || 0;
   $('selectedNetwork').textContent = ssid;
   $('wifiPassword').value = '';
   $('connectError').textContent = '';
@@ -805,9 +1030,9 @@ async function submitConnection(){
   }
   $('connectButton').disabled = true;
   $('connectButton').textContent = 'Connecting…';
-  $('connectError').textContent = 'Saving network and starting connection. The dashboard will remain available.';
+  $('connectError').textContent = 'Saving network. The repeater will align its channel before joining. Your phone may briefly disconnect; reconnect to ESP32-Repeater if needed.';
   try{
-    const body = 'ssid=' + encodeURIComponent(chosenSSID) + '&password=' + encodeURIComponent(password);
+    const body = 'ssid=' + encodeURIComponent(chosenSSID) + '&password=' + encodeURIComponent(password) + '&channel=' + encodeURIComponent(chosenChannel);
     const r = await fetch('/api/connect', {
       method:'POST',
       headers:{'Content-Type':'application/x-www-form-urlencoded'},
@@ -816,7 +1041,7 @@ async function submitConnection(){
     const data = await r.json();
     if(!r.ok || !data.ok) throw new Error(data.error || 'Connection request failed');
     closePassword();
-    $('heroText').textContent = 'Trying to connect to ' + chosenSSID + '. The repeater access point remains active.';
+    $('heroText').textContent = 'Trying to connect to ' + chosenSSID + '. If your phone drops the repeater Wi-Fi during channel alignment, reconnect to ESP32-Repeater; this dashboard will refresh automatically.';
     refreshAll();
   }catch(e){
     $('connectError').textContent = e.message;
@@ -867,7 +1092,7 @@ async function refreshAll(){
     $('apSSID').textContent = s.apSSID;
     $('natState').textContent = s.natActive ? 'ACTIVE' : (s.natSupported ? 'INACTIVE' : 'UNAVAILABLE');
     $('natState').className = 'value ' + (s.natActive ? 'good' : 'amber');
-    $('natInfo').textContent = s.natSupported ? 'NAPT API available; check connection' : 'Old Arduino core: NAT is not enabled by this sketch';
+    $('natInfo').textContent = s.natSupported ? 'NAPT API available; check connection' : 'NAPT available in this Core 4 build; check active status';
     $('rssi').textContent = s.connected ? (s.rssi + ' dBm') : '—';
     $('clients').textContent = s.clients;
     $('uptime').textContent = s.uptime;
@@ -877,9 +1102,17 @@ async function refreshAll(){
     $('heap').textContent = (s.freeHeap / 1024).toFixed(1) + ' KB';
     $('tx').textContent = s.txPower;
     $('attempts').textContent = s.attempts;
-  }catch(e){}
+    $('apChannel').textContent = 'Channel ' + s.apChannel;
+  }catch(e){
+    $('headerState').textContent = 'Reconnecting to repeater…';
+    $('stateDot').className = 'dot';
+    $('heroText').textContent = 'The Wi-Fi link to the repeater was interrupted. Reconnect your phone to ESP32-Repeater; this page will update automatically when it is back.';
+  }
   loadLogs();
 }
+
+window.addEventListener('online', () => refreshAll());
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshAll(); });
 
 refreshAll();
 setInterval(refreshAll, 2500);
@@ -938,13 +1171,15 @@ void handleStatus() {
   json += ",\"staIP\":\"" + stationIP + "\"";
   json += ",\"gateway\":\"" + stationGateway + "\"";
   json += ",\"apIP\":\"" + WiFi.softAPIP().toString() + "\"";
+  const uint8_t activeChannel = connected ? WiFi.channel() : currentAPChannel;
+  json += ",\"apChannel\":" + String(activeChannel);
   json += ",\"rssi\":" + String(connected ? WiFi.RSSI() : -127);
   json += ",\"clients\":" + String(WiFi.softAPgetStationNum());
   json += ",\"uptime\":\"" + uptimeString() + "\"";
   json += ",\"freeHeap\":" + String(ESP.getFreeHeap());
   json += ",\"attempts\":" + String(reconnectAttempts);
-  json += ",\"txPower\":\"19.5 dBm requested\"";
-#if defined(ESP_ARDUINO_VERSION_MAJOR) && (ESP_ARDUINO_VERSION_MAJOR >= 3)
+  json += ",\"txPower\":\"19.5 dBm requested; HT20\"";
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && (ESP_ARDUINO_VERSION_MAJOR >= 4)
   json += ",\"natSupported\":true";
 #else
   json += ",\"natSupported\":false";
@@ -985,8 +1220,22 @@ void handleConnect() {
     return;
   }
 
-  beginUpstreamConnection(ssid, password, true);
-  server.send(200, "application/json", "{\"ok\":true,\"message\":\"Connection attempt started\"}");
+  if (pendingConnection) {
+    server.send(409, "application/json", "{\"ok\":false,\"error\":\"A connection request is already queued\"}");
+    return;
+  }
+
+  int requestedChannel = server.arg("channel").toInt();
+  if (requestedChannel < 1 || requestedChannel > 13) requestedChannel = 0;
+
+  pendingSSID = ssid;
+  pendingPassword = password;
+  pendingChannel = (uint8_t)requestedChannel;
+  pendingConnection = true;
+  pendingConnectionAt = millis() + 1200UL;
+
+  addLog("Wi-Fi selection accepted: " + ssid);
+  server.send(202, "application/json", "{\"ok\":true,\"message\":\"Connection attempt queued\"}");
 }
 
 void handleReconnect() {
@@ -1000,7 +1249,7 @@ void handleReconnect() {
 
 void handleForget() {
   WiFi.disconnect(false);
-  setNAT(false);
+  if (natActive) setNAT(false);
   upstreamWasConnected = false;
   natActive = false;
   eraseCredentials();
@@ -1048,9 +1297,33 @@ void startWebServer() {
 void monitorAPClients() {
   const uint8_t clients = WiFi.softAPgetStationNum();
   if (clients != previousAPClientCount) {
+    if (clients > previousAPClientCount) {
+      addLog("Device connected to repeater AP; clients: " + String(clients));
+    } else {
+      addLog("Device disconnected from repeater AP; clients: " + String(clients));
+    }
     previousAPClientCount = clients;
-    addLog("Repeater client count: " + String(clients));
   }
+}
+
+// -----------------------------------------------------------------------------
+// DEFERRED CONNECTION REQUEST
+// -----------------------------------------------------------------------------
+
+void processPendingConnection() {
+  if (!pendingConnection) return;
+  if ((int32_t)(millis() - pendingConnectionAt) < 0) return;
+
+  pendingConnection = false;
+  String ssid = pendingSSID;
+  String password = pendingPassword;
+  uint8_t channel = pendingChannel;
+  pendingSSID = "";
+  pendingPassword = "";
+  pendingChannel = 0;
+
+  beginUpstreamConnection(ssid, password, channel, true);
+  password = "";
 }
 
 // -----------------------------------------------------------------------------
@@ -1063,8 +1336,10 @@ void setup() {
   addLog("ESP32 repeater booting");
   loadSavedCredentials();
 
+  // Hostname must be set before starting the Wi-Fi interfaces in core 4.x.
+  WiFi.setHostname("ESP-Repeater");
   WiFi.persistent(false);
-  WiFi.setAutoReconnect(true);
+  WiFi.setAutoReconnect(false); // Reconnect policy is controlled below with backoff.
   WiFi.mode(WIFI_AP_STA);
   applyMaximumTransmitPower();
 
@@ -1072,14 +1347,17 @@ void setup() {
     addLog("Access point IP configuration failed");
   }
 
-  if (WiFi.softAP(AP_SSID, AP_PASSWORD, AP_CHANNEL, 0, AP_MAX_CLIENTS)) {
+  const uint8_t bootChannel = (haveCredentials && savedCredentials.channel >= 1 && savedCredentials.channel <= 13)
+                                ? savedCredentials.channel : AP_CHANNEL;
+  currentAPChannel = bootChannel;
+  if (WiFi.softAP(AP_SSID, AP_PASSWORD, bootChannel, 0, AP_MAX_CLIENTS)) {
     addLog("Repeater access point started: " + String(AP_SSID));
     addLog("Dashboard: http://192.168.77.1/");
   } else {
     addLog("Repeater access point failed to start");
   }
 
-  applyMaximumTransmitPower();
+  applyRadioSettings();
 
   mdnsStarted = MDNS.begin(MDNS_HOST);
   if (mdnsStarted) {
@@ -1089,13 +1367,24 @@ void setup() {
     addLog("mDNS startup failed");
   }
 
+  configureAPDHCPDNS();
+  // Core 4.x / ESP-IDF 5.4+ can advertise the captive-portal URI in DHCP.
+  // Phones that support this option may open their captive-portal assistant.
+  if (WiFi.AP.enableDhcpCaptivePortal()) {
+    addLog("DHCP captive-portal URL advertised");
+  } else {
+    addLog("DHCP captive-portal option unavailable; probe/DNS fallback active");
+  }
   startDNSProxy();
   startWebServer();
+  WiFi.onEvent(onWiFiEvent);
   previousAPClientCount = WiFi.softAPgetStationNum();
 
   if (haveCredentials) {
     portalMode = true;
     addLog("Starting saved upstream Wi-Fi connection");
+    // The AP was started on the last saved upstream channel at boot.
+    applyRadioSettings();
     WiFi.begin(savedCredentials.ssid, savedCredentials.password);
     lastReconnectAttempt = millis();
   } else {
@@ -1106,7 +1395,16 @@ void setup() {
 
 void loop() {
   server.handleClient();
+  processPendingConnection();
   processDNSProxy();
+  processWiFiEvents();
+
+  // Release the scan guard once the asynchronous scan has completed, even if
+  // the phone closed its setup page before fetching the results.
+  if (scanInProgress && WiFi.scanComplete() != -1) {
+    scanInProgress = false;
+  }
+
   maintainUpstreamConnection();
 
   const uint32_t now = millis();
