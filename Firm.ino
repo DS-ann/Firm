@@ -308,7 +308,7 @@ void applyRadioSettings() {
 
   // Keep the AP at 20 MHz (HT20): usually more robust in crowded 2.4 GHz
   // environments than HT40. Keep legacy b/g/n rates enabled for compatibility.
-  esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);
+  esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW20);
   esp_wifi_set_protocol(WIFI_IF_AP,
                         WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
 
