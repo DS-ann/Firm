@@ -138,6 +138,28 @@ String pendingPassword;
 uint8_t pendingChannel = 0;
 uint32_t pendingConnectionAt = 0;
 
+// A selected network is only written to NVS after STA receives an IP address.
+// Until then its credentials live in RAM so a bad password cannot overwrite a
+// previously working saved network.
+enum ConnectionDialogState : uint8_t {
+  CONNECT_DIALOG_IDLE = 0,
+  CONNECT_DIALOG_CONNECTING,
+  CONNECT_DIALOG_RECONNECTING,
+  CONNECT_DIALOG_WRONG_PASSWORD,
+  CONNECT_DIALOG_CONNECTED
+};
+ConnectionDialogState connectionDialogState = CONNECT_DIALOG_IDLE;
+bool candidateConnectionActive = false;
+String candidateSSID;
+String candidatePassword;
+uint8_t candidateChannel = 0;
+uint8_t candidateLastDisconnectReason = 0;
+uint8_t candidateHandshakeTimeouts = 0;
+uint8_t candidateRetryCount = 0;
+uint32_t candidateJoinStarted = 0;
+uint32_t candidateRetryAt = 0;
+uint32_t candidateRetryDelayMs = 4000UL;
+
 uint32_t bootMillis = 0;
 uint32_t lastReconnectAttempt = 0;
 uint32_t retryDelayMs = CONNECT_TIMEOUT_BEFORE_RETRY_MS;
@@ -363,55 +385,98 @@ void setNAT(bool enable) {
 // WIFI CONNECTION CONTROL
 // -----------------------------------------------------------------------------
 
-void beginUpstreamConnection(const String &ssid, const String &password,
-                             uint8_t channel, bool persist) {
+bool isDefinitePasswordFailure(uint8_t reason) {
+  return reason == WIFI_REASON_AUTH_FAIL ||
+         reason == WIFI_REASON_802_1X_AUTH_FAILED;
+}
+
+bool isHandshakeTimeout(uint8_t reason) {
+  return reason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT ||
+         reason == WIFI_REASON_HANDSHAKE_TIMEOUT;
+}
+
+void startCandidateJoin(bool retrying) {
+  // Disconnect the station only; the repeater AP remains enabled.
+  WiFi.disconnect(false);
+  delay(80);
+
+  if (candidateChannel >= 1 && candidateChannel <= 13) {
+    alignAPChannel(candidateChannel);
+  }
+
+  applyRadioSettings();
+  WiFi.begin(candidateSSID.c_str(), candidatePassword.c_str());
+  candidateJoinStarted = millis();
+  candidateRetryAt = 0;
+  connectionDialogState = retrying ? CONNECT_DIALOG_RECONNECTING
+                                   : CONNECT_DIALOG_CONNECTING;
+  addLog(String(retrying ? "Retrying upstream Wi-Fi: " : "Connecting to upstream Wi-Fi: ") + candidateSSID);
+}
+
+void beginCandidateConnection(const String &ssid, const String &password,
+                              uint8_t channel) {
   if (ssid.length() == 0 || ssid.length() > 32 || password.length() > 63) {
     addLog("Rejected invalid Wi-Fi credentials");
+    connectionDialogState = CONNECT_DIALOG_IDLE;
     return;
   }
 
-  if (persist) {
-    if (!saveCredentials(ssid, password, channel)) {
-      addLog("Flash save failed; credentials kept for this session");
-      memset(&savedCredentials, 0, sizeof(savedCredentials));
-      ssid.toCharArray(savedCredentials.ssid, sizeof(savedCredentials.ssid));
-      password.toCharArray(savedCredentials.password, sizeof(savedCredentials.password));
-      savedCredentials.channel = (channel >= 1 && channel <= 13) ? channel : 0;
-      selectedSSID = ssid;
-      selectedChannel = savedCredentials.channel;
-      haveCredentials = true;
-    }
-  } else {
-    memset(&savedCredentials, 0, sizeof(savedCredentials));
-    ssid.toCharArray(savedCredentials.ssid, sizeof(savedCredentials.ssid));
-    password.toCharArray(savedCredentials.password, sizeof(savedCredentials.password));
-    savedCredentials.channel = (channel >= 1 && channel <= 13) ? channel : 0;
-    selectedSSID = ssid;
-    selectedChannel = savedCredentials.channel;
-    haveCredentials = true;
-  }
+  candidateSSID = ssid;
+  candidatePassword = password;
+  candidateChannel = (channel >= 1 && channel <= 13) ? channel : 0;
+  candidateLastDisconnectReason = 0;
+  candidateHandshakeTimeouts = 0;
+  candidateRetryCount = 0;
+  candidateRetryDelayMs = 4000UL;
+  candidateRetryAt = 0;
+  candidateConnectionActive = true;
 
   selectedSSID = ssid;
-  selectedChannel = (channel >= 1 && channel <= 13) ? channel : 0;
+  selectedChannel = candidateChannel;
   portalMode = true;
   retryDelayMs = CONNECT_TIMEOUT_BEFORE_RETRY_MS;
   reconnectAttempts = 0;
   lastReconnectAttempt = millis();
 
-  addLog("Connecting to: " + ssid);
+  startCandidateJoin(false);
+}
 
-  // Disconnect only the STA interface; do not turn off the repeater AP.
-  WiFi.disconnect(false);
-  delay(80);
+void scheduleCandidateRetry(uint8_t reason, const String &description) {
+  if (!candidateConnectionActive) return;
+  candidateLastDisconnectReason = reason;
+  connectionDialogState = CONNECT_DIALOG_RECONNECTING;
+  candidateRetryAt = millis() + candidateRetryDelayMs;
+  candidateRetryCount++;
+  reconnectAttempts++;
+  addLog(description + "; retry scheduled");
 
-  // The classic ESP32 has one radio. Align the AP to the selected hotspot's
-  // channel before joining it, avoiding a second surprise channel migration.
-  if (selectedChannel >= 1 && selectedChannel <= 13) {
-    alignAPChannel(selectedChannel);
+  if (candidateRetryDelayMs < MAX_RETRY_DELAY_MS) {
+    candidateRetryDelayMs *= 2UL;
+    if (candidateRetryDelayMs > MAX_RETRY_DELAY_MS) {
+      candidateRetryDelayMs = MAX_RETRY_DELAY_MS;
+    }
+  }
+}
+
+void maintainCandidateConnection() {
+  if (!candidateConnectionActive || WiFi.status() == WL_CONNECTED ||
+      connectionDialogState == CONNECT_DIALOG_WRONG_PASSWORD) {
+    return;
   }
 
-  applyRadioSettings();
-  WiFi.begin(ssid.c_str(), password.c_str());
+  const uint32_t now = millis();
+  if ((connectionDialogState == CONNECT_DIALOG_CONNECTING ||
+       connectionDialogState == CONNECT_DIALOG_RECONNECTING) &&
+      candidateRetryAt == 0 &&
+      (uint32_t)(now - candidateJoinStarted) >= CONNECT_TIMEOUT_BEFORE_RETRY_MS) {
+    scheduleCandidateRetry(candidateLastDisconnectReason,
+                            "Upstream connection timed out; checking signal and retrying");
+  }
+
+  if (connectionDialogState == CONNECT_DIALOG_RECONNECTING && candidateRetryAt != 0 &&
+      (int32_t)(now - candidateRetryAt) >= 0) {
+    startCandidateJoin(true);
+  }
 }
 
 void reconnectSavedNetwork(bool manualRequest) {
@@ -445,10 +510,41 @@ void processWiFiEvents() {
   pendingDisconnectReason = 0;
   portEXIT_CRITICAL(&wifiEventMux);
 
-  if (events & EVT_STA_CONNECTED) addLog("Upstream access point association established");
-  if (events & EVT_STA_GOT_IP) addLog("Upstream DHCP address received");
+  if (events & EVT_STA_CONNECTED) {
+    addLog("Upstream access point association established");
+  }
+  if (events & EVT_STA_GOT_IP) {
+    addLog("Upstream DHCP address received");
+  }
   if (events & EVT_STA_DISCONNECTED) {
     addLog("Wi-Fi disconnect event; reason code " + String(reason));
+
+    if (candidateConnectionActive &&
+        connectionDialogState != CONNECT_DIALOG_CONNECTED &&
+        connectionDialogState != CONNECT_DIALOG_WRONG_PASSWORD) {
+      if (isDefinitePasswordFailure(reason)) {
+        candidateLastDisconnectReason = reason;
+        candidateRetryAt = 0;
+        connectionDialogState = CONNECT_DIALOG_WRONG_PASSWORD;
+        addLog("Upstream authentication rejected; waiting for a corrected password");
+      } else if (isHandshakeTimeout(reason)) {
+        candidateHandshakeTimeouts++;
+        if (candidateHandshakeTimeouts >= 3) {
+          candidateLastDisconnectReason = reason;
+          candidateRetryAt = 0;
+          connectionDialogState = CONNECT_DIALOG_WRONG_PASSWORD;
+          addLog("Repeated Wi-Fi handshake failures; password or signal may be the cause");
+        } else {
+          scheduleCandidateRetry(reason,
+              "Wi-Fi handshake timed out; signal may be weak or password may be incorrect");
+        }
+      } else if (reason != WIFI_REASON_ASSOC_LEAVE && reason != WIFI_REASON_AUTH_LEAVE) {
+        scheduleCandidateRetry(reason,
+            "Upstream Wi-Fi unavailable (weak signal or access point not found)");
+      }
+      // ASSOC_LEAVE/AUTH_LEAVE are expected when this sketch deliberately
+      // disconnects the STA before joining or retrying another connection.
+    }
   }
   if (events & EVT_AP_CLIENT_CONNECTED) addLog("A device associated with repeater AP");
   if (events & EVT_AP_CLIENT_DISCONNECTED) addLog("A device left repeater AP");
@@ -456,6 +552,29 @@ void processWiFiEvents() {
 
 void maintainUpstreamConnection() {
   const bool connected = WiFi.status() == WL_CONNECTED;
+
+  if (connected && candidateConnectionActive &&
+      connectionDialogState != CONNECT_DIALOG_WRONG_PASSWORD) {
+    uint8_t actualChannel = (WiFi.channel() >= 1 && WiFi.channel() <= 13)
+                               ? (uint8_t)WiFi.channel() : candidateChannel;
+    if (!saveCredentials(candidateSSID, candidatePassword, actualChannel)) {
+      // Keep the working credentials in RAM even if NVS is unavailable.
+      memset(&savedCredentials, 0, sizeof(savedCredentials));
+      candidateSSID.toCharArray(savedCredentials.ssid, sizeof(savedCredentials.ssid));
+      candidatePassword.toCharArray(savedCredentials.password, sizeof(savedCredentials.password));
+      savedCredentials.channel = actualChannel;
+      selectedSSID = candidateSSID;
+      selectedChannel = actualChannel;
+      haveCredentials = true;
+      addLog("NVS save unavailable; working credentials retained for this session");
+    } else {
+      addLog("Verified upstream credentials saved to flash");
+    }
+    connectionDialogState = CONNECT_DIALOG_CONNECTED;
+    candidateConnectionActive = false;
+    candidateRetryAt = 0;
+    candidatePassword = "";
+  }
 
   if (connected && !upstreamWasConnected) {
     upstreamWasConnected = true;
@@ -486,7 +605,7 @@ void maintainUpstreamConnection() {
     if (natActive) setNAT(false);
   }
 
-  if (!connected && haveCredentials && !scanInProgress) {
+  if (!connected && haveCredentials && !candidateConnectionActive && !scanInProgress) {
     const uint32_t now = millis();
     if ((uint32_t)(now - lastReconnectAttempt) >= retryDelayMs) {
       lastReconnectAttempt = now;
@@ -920,13 +1039,13 @@ button{font:inherit;cursor:pointer;border:0;border-radius:10px;padding:11px 15px
 
 <div class="modal" id="passwordModal" role="dialog" aria-modal="true" aria-label="Wi-Fi password">
   <div class="sheet">
-    <div class="sheetHead"><h3>Connect to network</h3><button class="close" onclick="closePassword()">✕</button></div>
+    <div class="sheetHead"><h3>Connect to network</h3></div>
     <p class="notice">Selected network: <b id="selectedNetwork">—</b></p>
     <label id="passwordLabel" for="wifiPassword">Wi-Fi password</label>
     <input id="wifiPassword" class="field" type="password" maxlength="63" autocomplete="off" placeholder="Enter Wi-Fi password">
     <div class="notice" id="passwordNotice">For a normal WPA/WPA2 network, enter its password.</div>
     <button id="connectButton" class="full" onclick="submitConnection()">Connect</button>
-    <p id="connectError" class="notice"></p>
+    <p id="connectError" class="notice" aria-live="polite">The dialog will close only after the ESP32 is connected and has received an IP address.</p>
   </div>
 </div>
 
@@ -942,7 +1061,65 @@ function showModal(id){ $(id).classList.add('show'); }
 function hideModal(id){ $(id).classList.remove('show'); }
 function openWifi(){ showModal('wifiModal'); scanNetworks(); }
 function closeWifi(){ hideModal('wifiModal'); }
-function closePassword(){ hideModal('passwordModal'); }
+let connectionPollTimer = null;
+let connectionPollBusy = false;
+let connectionUiState = 'idle';
+
+function closePassword(){
+  // The password dialog is intentionally locked open until the ESP32 confirms
+  // a working STA connection and an IP address.
+  if(connectionUiState === 'connected') hideModal('passwordModal');
+}
+
+function stopConnectionPolling(){
+  if(connectionPollTimer){ clearInterval(connectionPollTimer); connectionPollTimer = null; }
+}
+
+function startConnectionPolling(){
+  stopConnectionPolling();
+  pollConnectionStatus();
+  connectionPollTimer = setInterval(pollConnectionStatus, 1100);
+}
+
+async function pollConnectionStatus(){
+  if(connectionPollBusy) return;
+  connectionPollBusy = true;
+  try{
+    const r = await fetch('/api/connect/status', {cache:'no-store'});
+    const data = await r.json();
+    connectionUiState = data.state || 'connecting';
+    if(connectionUiState === 'connected'){
+      stopConnectionPolling();
+      $('connectButton').disabled = true;
+      $('connectButton').textContent = 'Connected';
+      $('connectError').textContent = 'Connected successfully. Credentials have been saved. Closing…';
+      setTimeout(() => closePassword(), 650);
+      refreshAll();
+      return;
+    }
+    if(connectionUiState === 'wrong_password'){
+      $('connectButton').disabled = false;
+      $('connectButton').textContent = 'Try again';
+      $('connectError').textContent = data.message || 'Authentication failed. Check the password and try again.';
+      return;
+    }
+    if(connectionUiState === 'reconnecting'){
+      $('connectButton').disabled = false;
+      $('connectButton').textContent = 'Retry now / change password';
+      $('connectError').textContent = (data.message || 'Weak or unavailable Wi-Fi signal. Reconnecting…') + ' You can edit the password and retry.';
+      return;
+    }
+    $('connectButton').disabled = true;
+    $('connectButton').textContent = 'Connecting…';
+    $('connectError').textContent = data.message || 'Connecting to the selected Wi-Fi network…';
+  }catch(e){
+    // AP channel alignment may briefly disconnect the browser from the ESP32.
+    // Keep the modal and polling alive; the page will recover when Wi-Fi returns.
+    $('connectError').textContent = 'Reconnecting to the ESP32 dashboard… the connection check will resume automatically.';
+  }finally{
+    connectionPollBusy = false;
+  }
+}
 
 function setScanning(active, message){
   $('scanButton').disabled = active;
@@ -1013,7 +1190,11 @@ function chooseNetwork(ssid, secure, channel){
   chosenChannel = channel || 0;
   $('selectedNetwork').textContent = ssid;
   $('wifiPassword').value = '';
-  $('connectError').textContent = '';
+  stopConnectionPolling();
+  connectionUiState = 'idle';
+  $('connectButton').disabled = false;
+  $('connectButton').textContent = 'Connect';
+  $('connectError').textContent = 'Enter the password. This dialog stays open until the connection is confirmed.';
   $('wifiPassword').style.display = secure ? 'block' : 'none';
   $('passwordLabel').style.display = secure ? 'block' : 'none';
   $('passwordNotice').textContent = secure ? 'Enter the password for this network.' : 'This network is open; no password is required.';
@@ -1030,7 +1211,8 @@ async function submitConnection(){
   }
   $('connectButton').disabled = true;
   $('connectButton').textContent = 'Connecting…';
-  $('connectError').textContent = 'Saving network. The repeater will align its channel before joining. Your phone may briefly disconnect; reconnect to ESP32-Repeater if needed.';
+  $('connectError').textContent = 'Request accepted. The ESP32 is joining ' + chosenSSID + '. The dialog will stay open while it checks the connection.';
+  connectionUiState = 'connecting';
   try{
     const body = 'ssid=' + encodeURIComponent(chosenSSID) + '&password=' + encodeURIComponent(password) + '&channel=' + encodeURIComponent(chosenChannel);
     const r = await fetch('/api/connect', {
@@ -1040,14 +1222,12 @@ async function submitConnection(){
     });
     const data = await r.json();
     if(!r.ok || !data.ok) throw new Error(data.error || 'Connection request failed');
-    closePassword();
-    $('heroText').textContent = 'Trying to connect to ' + chosenSSID + '. If your phone drops the repeater Wi-Fi during channel alignment, reconnect to ESP32-Repeater; this dashboard will refresh automatically.';
-    refreshAll();
+    startConnectionPolling();
+    $('heroText').textContent = 'Trying to connect to ' + chosenSSID + '. The password dialog will close only after the ESP32 confirms the connection.';
   }catch(e){
     $('connectError').textContent = e.message;
-  }finally{
     $('connectButton').disabled = false;
-    $('connectButton').textContent = 'Connect';
+    $('connectButton').textContent = 'Try again';
   }
 }
 
@@ -1191,6 +1371,48 @@ void handleStatus() {
   server.send(200, "application/json", json);
 }
 
+void handleConnectionStatus() {
+  const char *state = "idle";
+  String message = "No connection attempt is active.";
+  switch (connectionDialogState) {
+    case CONNECT_DIALOG_CONNECTING:
+      state = "connecting";
+      message = "Connecting to " + candidateSSID + ". Waiting for the access point and IP address…";
+      break;
+    case CONNECT_DIALOG_RECONNECTING:
+      state = "reconnecting";
+      message = "Connection is weak or the access point is temporarily unavailable. Reconnecting to " + candidateSSID + "…";
+      break;
+    case CONNECT_DIALOG_WRONG_PASSWORD:
+      state = "wrong_password";
+      message = "Authentication failed. The password may be incorrect. Check it and enter another password.";
+      if (candidateHandshakeTimeouts >= 3) {
+        message = "Repeated authentication handshakes failed. The password may be incorrect; weak signal can also cause this. Check the password and try again.";
+      }
+      break;
+    case CONNECT_DIALOG_CONNECTED:
+      state = "connected";
+      message = "Connected successfully to " + candidateSSID + ". Credentials saved.";
+      break;
+    default:
+      if (pendingConnection) {
+        state = "connecting";
+        message = "Preparing to connect to the selected Wi-Fi network…";
+      }
+      break;
+  }
+
+  String json = "{";
+  json += "\"state\":\"" + String(state) + "\"";
+  json += ",\"message\":\"" + jsonEscape(message) + "\"";
+  json += ",\"ssid\":\"" + jsonEscape(candidateSSID) + "\"";
+  json += ",\"retryCount\":" + String(candidateRetryCount);
+  json += ",\"connected\":" + String(WiFi.status() == WL_CONNECTED ? "true" : "false");
+  json += "}";
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", json);
+}
+
 void handleLogs() {
   String json = "[";
   json.reserve(2200);
@@ -1220,11 +1442,6 @@ void handleConnect() {
     return;
   }
 
-  if (pendingConnection) {
-    server.send(409, "application/json", "{\"ok\":false,\"error\":\"A connection request is already queued\"}");
-    return;
-  }
-
   int requestedChannel = server.arg("channel").toInt();
   if (requestedChannel < 1 || requestedChannel > 13) requestedChannel = 0;
 
@@ -1239,6 +1456,10 @@ void handleConnect() {
 }
 
 void handleReconnect() {
+  if (candidateConnectionActive) {
+    server.send(409, "application/json", "{\"ok\":false,\"error\":\"A selected Wi-Fi connection is still being checked\"}");
+    return;
+  }
   if (!haveCredentials) {
     server.send(400, "application/json", "{\"ok\":false,\"error\":\"No saved Wi-Fi network\"}");
     return;
@@ -1248,6 +1469,13 @@ void handleReconnect() {
 }
 
 void handleForget() {
+  pendingConnection = false;
+  pendingSSID = "";
+  pendingPassword = "";
+  candidateConnectionActive = false;
+  candidatePassword = "";
+  candidateRetryAt = 0;
+  connectionDialogState = CONNECT_DIALOG_IDLE;
   WiFi.disconnect(false);
   if (natActive) setNAT(false);
   upstreamWasConnected = false;
@@ -1278,6 +1506,7 @@ void startWebServer() {
   server.on("/fwlink", HTTP_GET, handlePortalProbe);
 
   server.on("/api/status", HTTP_GET, handleStatus);
+  server.on("/api/connect/status", HTTP_GET, handleConnectionStatus);
   server.on("/api/logs", HTTP_GET, handleLogs);
   server.on("/api/scan", HTTP_POST, handleScanStart);
   server.on("/api/scan/results", HTTP_GET, handleScanResults);
@@ -1322,7 +1551,7 @@ void processPendingConnection() {
   pendingPassword = "";
   pendingChannel = 0;
 
-  beginUpstreamConnection(ssid, password, channel, true);
+  beginCandidateConnection(ssid, password, channel);
   password = "";
 }
 
@@ -1406,6 +1635,7 @@ void loop() {
   }
 
   maintainUpstreamConnection();
+  maintainCandidateConnection();
 
   const uint32_t now = millis();
   if ((uint32_t)(now - lastStatusCheck) >= STATUS_INTERVAL_MS) {
